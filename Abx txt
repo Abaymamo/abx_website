@@ -1,1 +1,428 @@
+// ==UserScript==
+// @name         Instant Claim + Result Capture (chat-rain-button)
+// @namespace    local.claim.autoclicker
+// @version      1.5.0
+// @description  Clicks button.chat-rain-button instantly on hulusport.com and its embedded game frame; captures the name that replaces it.
+// @author       abx
+// @match        *://*/*
+// @run-at       document-start
+// @grant        none
+// ==/UserScript==
 
+(function () {
+  'use strict';
+
+  /* ===================== CONFIG ===================== */
+  const CONFIG = {
+    // Site lock: only run on these hosts, or in frames embedded by them.
+    lockToSite: true,
+    allowedHosts: ['hulusport.com', 'hulusport.et'],
+    selectors: ['button.chat-rain-button'],   // exact hook
+    textMatch: ['claim'],                     // backup if the class changes
+    scanSelector: 'button, a, [role="button"], input[type="button"], input[type="submit"]',
+    cooldownMs: 40,        // min gap between two clicks on the same element
+    maxPerMinute: 0,        // 0 = unlimited
+    pollMs: 20,            // safety sweep
+    requireVisible: true,
+    shadowRoots: true,
+    syncHook: true,         // click inside appendChild/innerHTML — beats same-task removal
+    retryMs: 30,            // re-click once if the site attached its listener after insertion
+    captureResult: true,
+    resultWindowMs: 4000,
+    hud: true,
+    storeKey: 'claimAuto.history.v1',
+    verbose: true,
+  };
+  /* ================================================== */
+
+  const SEL_ALL = CONFIG.selectors.concat([CONFIG.scanSelector]).join(',');
+
+  const lastClick = new WeakMap();
+  const retried = new WeakSet();
+  const clickTimes = [];
+  let enabled = true;
+  let clicks = 0;
+  let scheduled = false;
+  let hudEl = null;
+
+  let history = [];
+  try { history = JSON.parse(localStorage.getItem(CONFIG.storeKey) || '[]') || []; }
+  catch (_) { history = []; }
+  if (!Array.isArray(history)) history = [];
+
+  const log = (...a) => CONFIG.verbose && console.log('%c[claim]', 'color:#09c;font-weight:bold', ...a);
+  const norm = s => (s || '').replace(/\s+/g, ' ').trim();
+
+  const isEnabled = el =>
+    !(el.disabled === true || (el.getAttribute && el.getAttribute('aria-disabled') === 'true'));
+
+  const isVisible = el =>
+    !CONFIG.requireVisible || (el.isConnected && el.getClientRects().length > 0);
+
+  const textOf = el =>
+    ((el.textContent || '') + ' ' + (el.value || '')).replace(/\s+/g, ' ').trim().toLowerCase();
+
+  function matches(el) {
+    if (!el || !el.matches) return false;
+    for (const s of CONFIG.selectors) {
+      try { if (el.matches(s)) return true; } catch (_) { /* bad selector */ }
+    }
+    if (!el.matches(CONFIG.scanSelector)) return false;
+    const t = textOf(el);
+    return !!t && CONFIG.textMatch.some(k => t.includes(k));
+  }
+
+  function fire(el) {
+    const r = el.getBoundingClientRect();
+    const b = {
+      bubbles: true, cancelable: true, composed: true, view: window,
+      clientX: r.left + r.width / 2,
+      clientY: r.top + r.height / 2,
+      button: 0, detail: 1,
+    };
+    try {
+      el.dispatchEvent(new PointerEvent('pointerdown',
+        { ...b, buttons: 1, pointerId: 1, isPrimary: true, pointerType: 'mouse' }));
+    } catch (_) {}
+    el.dispatchEvent(new MouseEvent('mousedown', { ...b, buttons: 1 }));
+    try {
+      el.dispatchEvent(new PointerEvent('pointerup',
+        { ...b, buttons: 0, pointerId: 1, isPrimary: true, pointerType: 'mouse' }));
+    } catch (_) {}
+    el.dispatchEvent(new MouseEvent('mouseup', { ...b, buttons: 0 }));
+    el.click();
+  }
+
+  /* ---------------- HUD ---------------- */
+  function ensureHud() {
+    if (!CONFIG.hud) return null;
+    if (hudEl && hudEl.isConnected) return hudEl;
+    if (!document.body) return null;
+    hudEl = document.createElement('div');
+    hudEl.id = '__claim_hud';
+    hudEl.style.cssText = [
+      'position:fixed', 'right:14px', 'bottom:14px', 'z-index:2147483647',
+      'padding:6px 12px', 'border-radius:999px', 'pointer-events:none',
+      'background:rgba(9,15,21,.92)', 'border:1px solid #2b3d4f',
+      'color:#e6edf3', 'font:600 12px/1.4 system-ui,-apple-system,sans-serif',
+      'box-shadow:0 8px 24px -8px #000', 'max-width:60vw',
+      'white-space:nowrap', 'overflow:hidden', 'text-overflow:ellipsis',
+    ].join(';');
+    document.body.appendChild(hudEl);
+    return hudEl;
+  }
+
+  function renderHud() {
+    if (!CONFIG.hud) return;
+    const el = ensureHud();
+    if (!el) return;
+    const last = history[history.length - 1];
+    el.textContent = '✓ ' + history.length + (last && last.result ? ' · ' + last.result : ' · waiting');
+  }
+
+  function recordResult(result) {
+    const entry = { t: Date.now(), iso: new Date().toISOString(), result, url: location.href };
+    history.push(entry);
+    if (history.length > 200) history.splice(0, history.length - 200);
+    try { localStorage.setItem(CONFIG.storeKey, JSON.stringify(history)); } catch (_) {}
+    log('✓ result captured:', result, entry);
+    renderHud();
+  }
+
+  /* ---- capture the name/text that replaces the button ---- */
+  function watchResult(btn) {
+    if (!CONFIG.captureResult) return;
+    const slot = btn.parentElement;
+    if (!slot) return;
+
+    const before = norm(slot.textContent);
+    let done = false;
+
+    const slotHasClaim = () => CONFIG.selectors.some(s => {
+      try { return !!slot.querySelector(s); } catch (_) { return false; }
+    });
+
+    const finish = text => {
+      const t = norm(text);
+      if (done || !t) return;
+      if (t.toLowerCase() === 'claim' || t.toLowerCase() === before.toLowerCase()) return;
+      if (slotHasClaim()) return; // next round already up, not a result
+      done = true;
+      obs.disconnect();
+      recordResult(t);
+    };
+
+    const check = () => {
+      if (done) return;
+      if (!btn.isConnected) {
+        const t = norm(slot.textContent);
+        if (t) finish(t);
+        else {
+          const up = slot.parentElement;
+          const upText = up ? norm(up.textContent) : '';
+          if (upText && upText !== before && upText.length <= 120) finish(upText);
+        }
+      } else {
+        const t = norm(slot.textContent);
+        if (t && t !== before && t.length <= 120) finish(t);
+      }
+    };
+
+    const obs = new MutationObserver(() => queueMicrotask(check));
+    obs.observe(slot, { childList: true, subtree: true, characterData: true });
+
+    setTimeout(() => {
+      if (!done) { check(); if (!done) obs.disconnect(); }
+    }, CONFIG.resultWindowMs);
+  }
+
+  function tryClick(el, why) {
+    if (!enabled) return false;
+    if (!el.isConnected || !isVisible(el) || !isEnabled(el)) return false;
+
+    const now = Date.now();
+    if (now - (lastClick.get(el) || 0) < CONFIG.cooldownMs) return false;
+
+    if (CONFIG.maxPerMinute > 0) {
+      while (clickTimes.length && now - clickTimes[0] > 60000) clickTimes.shift();
+      if (clickTimes.length >= CONFIG.maxPerMinute) return false;
+      clickTimes.push(now);
+    }
+
+    lastClick.set(el, now);
+    clicks++;
+    log('clicked (' + why + ')', el);
+    watchResult(el);
+    fire(el);
+    scheduleRetry(el);
+    return true;
+  }
+
+  // If the site did `appendChild(btn); btn.addEventListener('click', …)`,
+  // the synchronous click lands before the listener exists. One late retry fixes it.
+  function scheduleRetry(el) {
+    if (!CONFIG.retryMs || retried.has(el)) return;
+    retried.add(el);
+    setTimeout(() => {
+      if (!enabled || !el.isConnected || !isEnabled(el) || !isVisible(el)) return;
+      if (CONFIG.selectors.some(s => { try { return el.matches(s); } catch (_) { return false; } })) {
+        clicks++;
+        log('retry click (late listener)', el);
+        fire(el);
+      }
+    }, CONFIG.retryMs);
+  }
+
+  /* ---------------- synchronous insertion hook ---------------- */
+  function fastCheck(node) {
+    if (!CONFIG.syncHook || !enabled || !node) return;
+    if (node.nodeType === 11) { // DocumentFragment
+      for (const el of node.querySelectorAll(SEL_ALL)) if (matches(el)) tryClick(el, 'sync-fragment');
+      return;
+    }
+    if (node.nodeType !== 1) return;
+    if (node.id === '__claim_hud') return;
+
+    if (matches(node)) { tryClick(node, 'sync'); return; }
+    if (!node.querySelectorAll) return;
+
+    let list;
+    try { list = node.querySelectorAll(SEL_ALL); } catch (_) { return; }
+    for (const el of list) if (matches(el)) tryClick(el, 'sync-tree');
+  }
+
+  function patchInsert() {
+    const wrap = (proto, name, collect) => {
+      const orig = proto[name];
+      if (!orig) return;
+      proto[name] = function (...args) {
+        const r = orig.apply(this, args);
+        try { if (CONFIG.syncHook && enabled) collect(args); } catch (_) {}
+        return r;
+      };
+    };
+
+    wrap(Node.prototype, 'appendChild', a => fastCheck(a[0]));
+    wrap(Node.prototype, 'insertBefore', a => fastCheck(a[0]));
+    wrap(Node.prototype, 'replaceChild', a => fastCheck(a[0]));
+    wrap(Element.prototype, 'append', a => a.forEach(fastCheck));
+    wrap(Element.prototype, 'prepend', a => a.forEach(fastCheck));
+
+    const iah = Element.prototype.insertAdjacentHTML;
+    if (iah) {
+      Element.prototype.insertAdjacentHTML = function (pos, html) {
+        const r = iah.call(this, pos, html);
+        try { if (CONFIG.syncHook && enabled) fastCheck(this); } catch (_) {}
+        return r;
+      };
+    }
+
+    try {
+      const d = Object.getOwnPropertyDescriptor(Element.prototype, 'innerHTML');
+      if (d && d.set && d.configurable) {
+        Object.defineProperty(Element.prototype, 'innerHTML', {
+          configurable: true,
+          enumerable: d.enumerable,
+          get: d.get,
+          set(v) {
+            const r = d.set.call(this, v);
+            try { if (CONFIG.syncHook && enabled) fastCheck(this); } catch (_) {}
+            return r;
+          },
+        });
+      }
+    } catch (_) {}
+  }
+
+  /* ---------------- normal observer path ---------------- */
+  const seenShadow = new WeakSet();
+
+  function consider(el) {
+    if (CONFIG.shadowRoots && el.shadowRoot && !seenShadow.has(el)) {
+      seenShadow.add(el);
+      observeRoot(el.shadowRoot);
+      scanIn(el.shadowRoot);
+    }
+    if (matches(el)) tryClick(el, 'scan');
+  }
+
+  function scanIn(root) {
+    if (!root) return;
+    if (root.nodeType === 1) consider(root);
+    if (!root.querySelectorAll) return;
+
+    let list;
+    try { list = root.querySelectorAll(SEL_ALL); }
+    catch (_) { list = root.querySelectorAll(CONFIG.scanSelector); }
+    for (const el of list) consider(el);
+  }
+
+  const pending = new Set();
+
+  function flush() {
+    scheduled = false;
+    if (!enabled || pending.size === 0) { pending.clear(); return; }
+    const nodes = [...pending];
+    pending.clear();
+    for (const n of nodes) {
+      if (!n.isConnected) continue;
+      if (hudEl && hudEl.contains(n)) continue;
+      if (n.nodeType === 3) {
+        if (n.parentElement) consider(n.parentElement);
+      } else if (n.nodeType === 1) {
+        if (matches(n)) tryClick(n, 'mutation');
+        else scanIn(n);
+      }
+    }
+  }
+
+  function schedule() {
+    if (scheduled) return;
+    scheduled = true;
+    queueMicrotask(flush);
+  }
+
+  function observeRoot(root) {
+    observer.observe(root, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+      attributes: true,
+      attributeFilter: ['disabled', 'class', 'style', 'hidden', 'aria-disabled'],
+    });
+  }
+
+  const observer = new MutationObserver(muts => {
+    for (const m of muts) {
+      if (m.type === 'childList') {
+        for (const n of m.addedNodes) pending.add(n);
+      } else if (m.type === 'characterData') {
+        if (m.target.parentElement) pending.add(m.target);
+      } else {
+        pending.add(m.target);
+      }
+    }
+    if (pending.size) schedule();
+  });
+
+  /* ---------------------------- start ---------------------------- */
+  function siteAllowed() {
+    if (!CONFIG.lockToSite) return true;
+    const okHost = h => !!h && CONFIG.allowedHosts.some(x => h === x || h.endsWith('.' + x));
+    if (okHost(location.hostname)) return true;
+    // cross-origin game iframe: the only clue about the parent is the referrer
+    try { if (okHost(new URL(document.referrer).hostname)) return true; } catch (_) {}
+    return false;
+  }
+
+  function start() {
+    if (!siteAllowed()) {
+      enabled = false;
+      log('skipped — not hulusport (' + location.hostname + ')');
+      return;
+    }
+    patchInsert();
+    observeRoot(document.documentElement);
+    scanIn(document);
+    setInterval(() => { if (enabled) scanIn(document); }, CONFIG.pollMs);
+    renderHud();
+    const framed = (() => { try { return window.top !== window; } catch (_) { return true; } })();
+    log('ready ' + (framed ? '[iframe] ' : '') + location.href);
+  }
+
+  if (document.documentElement) start();
+  else {
+    const boot = new MutationObserver(() => {
+      if (document.documentElement) { boot.disconnect(); start(); }
+    });
+    boot.observe(document, { childList: true, subtree: true });
+  }
+
+  /* ---------------------------- controls ------------------------- */
+  window.addEventListener('keydown', e => {
+    if (e.altKey && e.shiftKey && e.code === 'KeyC') {
+      enabled = !enabled;
+      log(enabled ? 'ON' : 'OFF');
+      if (enabled) scanIn(document);
+    }
+    if (e.altKey && e.shiftKey && e.code === 'KeyH') {
+      if (hudEl) { hudEl.remove(); hudEl = null; }
+      else renderHud();
+    }
+  });
+
+  window.__claimAuto = {
+    get enabled() { return enabled; },
+    set enabled(v) { enabled = !!v; if (enabled) scanIn(document); },
+    get clicks() { return clicks; },
+    get history() { return history.slice(); },
+    export: () => JSON.stringify(history),
+    clear: () => {
+      history = [];
+      try { localStorage.removeItem(CONFIG.storeKey); } catch (_) {}
+      renderHud();
+    },
+    // logs every matching button as it is inserted, with a timestamp
+    debugWatch: (seconds = 60) => {
+      log('debug watch started for ' + seconds + 's');
+      const see = n => {
+        if (!n || n.nodeType !== 1) return;
+        let hit = null;
+        try {
+          if (n.matches && CONFIG.selectors.some(s => n.matches(s))) hit = n;
+          else if (n.querySelectorAll) hit = n.querySelector(CONFIG.selectors.join(','));
+        } catch (_) {}
+        if (hit) log('SPAWN @' + performance.now().toFixed(1) + 'ms', hit.outerHTML.slice(0, 200));
+      };
+      const mo = new MutationObserver(ms => ms.forEach(m => m.addedNodes.forEach(see)));
+      mo.observe(document, { childList: true, subtree: true });
+      setTimeout(() => { mo.disconnect(); log('debug watch ended'); }, seconds * 1000);
+    },
+    config: CONFIG,
+    get allowed() { return siteAllowed(); },
+    scan: () => scanIn(document),
+    // lists the iframes of the current document, for diagnosing where the chat lives
+    frames: () => { try { return [...document.querySelectorAll('iframe')].map(f => f.src); } catch (_) { return []; } },
+    fire,
+  };
+})();
