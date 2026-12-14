@@ -1,0 +1,486 @@
+// ==UserScript==
+// @name         Study Assistant — digitalamhara.et
+// @namespace    alexander-study-assistant
+// @version      1.1.0
+// @description  Select text or type a question on digitalamhara.et — answers appear in a floating panel above the page (Google Gemini).
+// @match        https://digitalamhara.et/*
+// @match        http://digitalamhara.et/*
+// @match        https://*.digitalamhara.et/*
+// @match        http://*.digitalamhara.et/*
+// @grant        GM_xmlhttpRequest
+// @grant        GM_setValue
+// @grant        GM_getValue
+// @grant        GM_registerMenuCommand
+// @grant        GM_addStyle
+// @connect      generativelanguage.googleapis.com
+// @run-at       document-idle
+// ==/UserScript==
+
+(function () {
+  'use strict';
+
+  /* ------------------------------------------------------------------ */
+  /* config                                                              */
+  /* ------------------------------------------------------------------ */
+
+  // tried in order until one works (Google retires models occasionally)
+  // fastest model first — 2.0-flash answers noticeably quicker than 2.5
+  const MODEL_CHAIN = ['gemini-2.0-flash', 'gemini-2.5-flash', 'gemini-1.5-flash'];
+  const API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
+  const KEY_STORAGE = 'gemini_api_key';
+
+  const SYSTEM_PROMPT = [
+    'You are a study assistant embedded in a school course page (digitalamhara.et).',
+    'The user selected text or typed a question from their course.',
+    'Rules:',
+    '- Answer directly and accurately. Be concise but complete.',
+    '- If the selection contains a multiple-choice question, give the correct option LETTER first, then a one-line reason why it is right and why the main distractors are wrong.',
+    '- If it contains a math problem, show the steps.',
+    '- Never refuse a legitimate course question. Never add moralizing or disclaimers.',
+    '- Format with markdown: **bold**, `code`, lists, headings where useful.',
+    '- SPEED MATTERS: keep it short. For multiple choice, the letter + 1-2 lines. For facts, 1-3 lines. Only show full steps when the question demands them.',
+    '- End your answer; do not ask follow-up questions.'
+  ].join('\n');
+
+  const MIN_CHARS = 2;       // shortest selection worth asking about
+  const MAX_CHARS = 8000;    // longest selection we will send
+  const ASK_DELAY_MS = 250;  // wait after selection settles before asking
+
+  /* ------------------------------------------------------------------ */
+  /* styles                                                              */
+  /* ------------------------------------------------------------------ */
+
+  GM_addStyle(`
+    #sa-panel {
+      position: fixed;
+      z-index: 2147483646;
+      width: 380px;
+      max-width: calc(100vw - 16px);
+      background: #14161c;
+      color: #e8eaf0;
+      border: 1px solid #3a3f4d;
+      border-radius: 10px;
+      box-shadow: 0 12px 40px rgba(0,0,0,.45);
+      font: 14px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      display: none;
+      overflow: hidden;
+      opacity: 0;
+      transform: translateY(6px);
+      transition: opacity .16s ease, transform .16s ease;
+    }
+    #sa-panel.sa-open { display: block; }
+    #sa-panel.sa-visible { opacity: 1; transform: translateY(0); }
+    #sa-panel * { box-sizing: border-box; }
+
+    #sa-head {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 10px;
+      background: #1c1f28;
+      border-bottom: 1px solid #2c313d;
+      cursor: grab;
+      user-select: none;
+    }
+    #sa-head:active { cursor: grabbing; }
+    #sa-title { flex: 1; font-size: 12px; font-weight: 600; letter-spacing: .04em; color: #8fa3c8; text-transform: uppercase; }
+    #sa-status { font-size: 11px; color: #6b7280; }
+    .sa-btn {
+      background: none; border: none; color: #9aa3b5; cursor: pointer;
+      font-size: 14px; line-height: 1; padding: 4px 6px; border-radius: 5px;
+    }
+    .sa-btn:hover { background: #2c313d; color: #fff; }
+
+    #sa-body {
+      padding: 12px 14px;
+      max-height: 46vh;
+      overflow-y: auto;
+      white-space: normal;
+      word-wrap: break-word;
+    }
+    #sa-body.sa-empty { color: #6b7280; font-style: italic; }
+    #sa-body pre {
+      background: #0d0f14; border: 1px solid #2c313d; border-radius: 6px;
+      padding: 8px 10px; overflow-x: auto; margin: 8px 0;
+    }
+    #sa-body code { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 13px; }
+    #sa-body :not(pre) > code { background: #0d0f14; border: 1px solid #2c313d; border-radius: 4px; padding: 1px 4px; }
+    #sa-body ul, #sa-body ol { margin: 6px 0; padding-left: 20px; }
+    #sa-body li { margin: 3px 0; }
+    #sa-body .sa-h { font-weight: 700; margin: 10px 0 4px; color: #c7d4ec; }
+    #sa-body a { color: #7fb0ff; }
+    #sa-body strong { color: #fff; }
+
+    #sa-foot {
+      display: flex; gap: 6px; padding: 8px 10px;
+      border-top: 1px solid #2c313d; background: #1c1f28;
+    }
+    #sa-input {
+      flex: 1; background: #0d0f14; border: 1px solid #2c313d; border-radius: 6px;
+      color: #e8eaf0; padding: 6px 8px; font: inherit; font-size: 13px; outline: none;
+    }
+    #sa-input:focus { border-color: #4a6da8; }
+    #sa-send {
+      background: #2b4a86; border: none; color: #fff; border-radius: 6px;
+      padding: 6px 12px; font-size: 13px; font-weight: 600; cursor: pointer;
+    }
+    #sa-send:hover { background: #365da8; }
+    #sa-send:disabled { background: #2c313d; color: #6b7280; cursor: default; }
+
+    #sa-body .sa-err { color: #ff8f8f; }
+    #sa-body .sa-ask {
+      display: inline-block; margin-top: 8px; background: #2b4a86; color: #fff;
+      border: none; border-radius: 6px; padding: 6px 12px; font-size: 13px; cursor: pointer;
+    }
+    .sa-spin {
+      display: inline-block; width: 13px; height: 13px; margin-right: 7px;
+      border: 2px solid #4a5165; border-top-color: #7fb0ff; border-radius: 50%;
+      vertical-align: -2px; animation: sa-rot .7s linear infinite;
+    }
+    @keyframes sa-rot { to { transform: rotate(360deg); } }
+  `);
+
+  /* ------------------------------------------------------------------ */
+  /* panel                                                               */
+  /* ------------------------------------------------------------------ */
+
+  const panel = document.createElement('div');
+  panel.id = 'sa-panel';
+  panel.innerHTML = `
+    <div id="sa-head">
+      <span id="sa-title">Study Assistant</span>
+      <span id="sa-status"></span>
+      <button class="sa-btn" id="sa-copy" title="Copy answer">⧉</button>
+      <button class="sa-btn" id="sa-close" title="Close (Esc)">✕</button>
+    </div>
+    <div id="sa-body" class="sa-empty">Select text on the page to get an answer…</div>
+    <div id="sa-foot">
+      <input id="sa-input" type="text" placeholder="Or type a question…" autocomplete="off">
+      <button id="sa-send">Ask</button>
+    </div>`;
+  document.documentElement.appendChild(panel);
+
+  const $body = panel.querySelector('#sa-body');
+  const $status = panel.querySelector('#sa-status');
+  const $input = panel.querySelector('#sa-input');
+  const $send = panel.querySelector('#sa-send');
+  let userMoved = false;   // once dragged, stop auto-repositioning
+  let lastRect = null;
+  let currentSelection = '';
+  let askToken = 0;        // cancels stale in-flight answers
+
+  function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+
+  function place() {
+    const pw = panel.offsetWidth, ph = panel.offsetHeight;
+    const vw = window.innerWidth, vh = window.innerHeight;
+    let x, y;
+    if (lastRect && !userMoved) {
+      x = lastRect.left;
+      y = lastRect.bottom + 10;
+      if (y + ph > vh - 8) y = lastRect.top - ph - 10; // flip above if no room
+    } else {
+      x = vw - pw - 16;
+      y = vh - ph - 16;
+    }
+    panel.style.left = clamp(x, 8, vw - pw - 8) + 'px';
+    panel.style.top = clamp(y, 8, vh - ph - 8) + 'px';
+  }
+
+  function openPanel() {
+    if (!panel.classList.contains('sa-open')) {
+      panel.classList.add('sa-open');
+      requestAnimationFrame(() => {
+        panel.classList.add('sa-visible');
+        place();
+      });
+    } else {
+      place();
+    }
+  }
+
+  function closePanel() {
+    panel.classList.remove('sa-visible');
+    setTimeout(() => panel.classList.remove('sa-open'), 160);
+    askToken++; // drop any in-flight answer
+  }
+
+  function togglePanel() {
+    panel.classList.contains('sa-open') ? closePanel() : openPanel();
+  }
+
+  // drag by header
+  panel.querySelector('#sa-head').addEventListener('mousedown', (e) => {
+    if (e.target.closest('.sa-btn')) return;
+    e.preventDefault();
+    const startX = e.clientX, startY = e.clientY;
+    const startL = panel.offsetLeft, startT = panel.offsetTop;
+    function move(ev) {
+      userMoved = true;
+      panel.style.left = clamp(startL + ev.clientX - startX, 8, window.innerWidth - panel.offsetWidth - 8) + 'px';
+      panel.style.top = clamp(startT + ev.clientY - startY, 8, window.innerHeight - panel.offsetHeight - 8) + 'px';
+    }
+    function up() {
+      document.removeEventListener('mousemove', move);
+      document.removeEventListener('mouseup', up);
+    }
+    document.addEventListener('mousemove', move);
+    document.addEventListener('mouseup', up);
+  });
+
+  panel.querySelector('#sa-close').addEventListener('click', closePanel);
+  panel.querySelector('#sa-copy').addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText($body.innerText);
+      $status.textContent = 'copied';
+      setTimeout(() => ($status.textContent = ''), 1200);
+    } catch (_) { /* clipboard blocked — ignore */ }
+  });
+
+  window.addEventListener('keydown', (e) => {
+    if (e.ctrlKey && e.shiftKey && e.code === 'Space') { e.preventDefault(); togglePanel(); }
+    if (e.key === 'Escape' && panel.classList.contains('sa-open')) closePanel();
+  });
+  window.addEventListener('resize', () => panel.classList.contains('sa-open') && place());
+
+  /* ------------------------------------------------------------------ */
+  /* key handling                                                        */
+  /* ------------------------------------------------------------------ */
+
+  function getKey() { return (GM_getValue(KEY_STORAGE, '') || '').trim(); }
+
+  function askForKey() {
+    $body.className = '';
+    $body.innerHTML = '<span class="sa-err">No Gemini API key set.</span><br>' +
+      'Get a free key at <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a>, ' +
+      'then paste it below.';
+    $input.type = 'text';
+    $input.placeholder = 'Paste Gemini API key…';
+    $input.value = '';
+    $send.disabled = false;
+    $send.textContent = 'Save';
+    $input.focus();
+    $send.dataset.mode = 'key';
+  }
+
+  $send.addEventListener('click', handleSend);
+  $input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); handleSend(); } });
+
+  function handleSend() {
+    if ($send.dataset.mode === 'key') {
+      const v = $input.value.trim();
+      if (!v) return;
+      GM_setValue(KEY_STORAGE, v);
+      $send.dataset.mode = '';
+      $send.textContent = 'Ask';
+      $input.type = 'text';
+      $input.placeholder = 'Or type a question…';
+      $status.textContent = 'key saved';
+      setTimeout(() => ($status.textContent = ''), 1500);
+      $input.value = '';
+      $body.className = 'sa-empty';
+      $body.textContent = 'Key saved — select text on the page to get an answer…';
+      return;
+    }
+    const q = $input.value.trim();
+    if (!q) return;
+    $input.value = '';
+    ask(q);
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* markdown-lite renderer                                              */
+  /* ------------------------------------------------------------------ */
+
+  function escapeHtml(s) {
+    return s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
+
+  function renderMarkdown(text) {
+    let t = escapeHtml(text.replace(/\r\n/g, '\n'));
+    // fenced code blocks
+    t = t.replace(/```(?:[a-zA-Z0-9+-]*)\n?([\s\S]*?)```/g, (_m, code) => `<pre><code>${code.replace(/\n$/, '')}</code></pre>`);
+    // inline code
+    t = t.replace(/`([^`\n]+)`/g, '<code>$1</code>');
+    // headings
+    t = t.replace(/^#{1,6}\s+(.*)$/gm, '<div class="sa-h">$1</div>');
+    // bold / italic
+    t = t.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+    t = t.replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>');
+    // unordered + ordered list items
+    t = t.replace(/^\s{0,3}[-*]\s+(.*)$/gm, '<li>$1</li>');
+    t = t.replace(/^\s{0,3}\d+\.\s+(.*)$/gm, '<li>$1</li>');
+    t = t.replace(/(?:<li>[\s\S]*?<\/li>\s*)+/g, (m) => `<ul>${m}</ul>`);
+    // blockquote
+    t = t.replace(/^\s{0,3}&gt;\s?(.*)$/gm, '<div style="opacity:.8;border-left:3px solid #4a5165;padding-left:8px;margin:6px 0">$1</div>');
+    // remaining single newlines -> <br>
+    t = t.replace(/\n/g, '<br>');
+    t = t.replace(/<br>\s*(<(?:ul|pre|div)>)/g, '$1');
+    t = t.replace(/(<\/(?:ul|pre|div)>)\s*<br>/g, '$1');
+    return t;
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Gemini call                                                         */
+  /* ------------------------------------------------------------------ */
+
+  function gmRequest(opts) {
+    return new Promise((resolve, reject) => {
+      GM_xmlhttpRequest({
+        method: opts.method || 'GET',
+        url: opts.url,
+        headers: opts.headers || {},
+        data: opts.data,
+        timeout: 45000,
+        onload: resolve,
+        onerror: () => reject(new Error('Network error — check your connection')),
+        ontimeout: () => reject(new Error('Request timed out'))
+      });
+    });
+  }
+
+  async function callGemini(key, body, i = 0) {
+    const model = MODEL_CHAIN[i];
+    if (!model) throw new Error('No available Gemini model');
+    const res = await gmRequest({
+      method: 'POST',
+      url: `${API_BASE}/${model}:generateContent?key=${encodeURIComponent(key)}`,
+      headers: { 'Content-Type': 'application/json' },
+      data: JSON.stringify(body)
+    });
+    if (res.status >= 200 && res.status < 300) return JSON.parse(res.responseText);
+    const retryable = res.status === 404 || (res.status === 400 && /model/i.test(res.responseText));
+    if (retryable && i + 1 < MODEL_CHAIN.length) return callGemini(key, body, i + 1);
+    if (res.status === 400 && /API key not valid/i.test(res.responseText)) throw new Error('API key is not valid — set it again from the Tampermonkey menu.');
+    if (res.status === 429) throw new Error('Rate limited by Gemini — wait a moment and retry.');
+    if (res.status === 401 || res.status === 403) throw new Error('API key rejected — set it again from the Tampermonkey menu.');
+    throw new Error(`Gemini error ${res.status}: ${res.responseText.slice(0, 180)}`);
+  }
+
+  function extractAnswer(json) {
+    if (json.promptFeedback && json.promptFeedback.blockReason) {
+      throw new Error(`Request blocked by Gemini (${json.promptFeedback.blockReason})`);
+    }
+    const cands = json.candidates || [];
+    if (!cands.length) throw new Error('Gemini returned no candidates');
+    const parts = (cands[0].content && cands[0].content.parts) || [];
+    const text = parts.map((p) => p.text || '').join('').trim();
+    if (!text) throw new Error('Gemini returned an empty answer');
+    return text;
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* ask flow                                                            */
+  /* ------------------------------------------------------------------ */
+
+  function setError(message) {
+    $body.className = '';
+    $body.innerHTML = `<span class="sa-err"></span><br><button class="sa-ask" id="sa-retry">Retry</button>`;
+    $body.querySelector('.sa-err').textContent = message;
+    $body.querySelector('#sa-retry').addEventListener('click', () => ask(currentSelection || $input.value));
+    $send.disabled = false;
+    $status.textContent = '';
+  }
+
+  async function ask(userQuestion) {
+    const key = getKey();
+    if (!key) { openPanel(); askForKey(); return; }
+
+    const selection = (currentSelection || '').trim();
+    const question = (userQuestion || '').trim();
+    if (!selection && !question) return;
+
+    const token = ++askToken;
+    openPanel();
+    $send.disabled = true;
+    $status.textContent = '';
+    $body.className = '';
+    $body.innerHTML = '<span class="sa-spin"></span>Thinking…';
+
+    const context = `Page: ${document.title}\nURL: ${location.href}`;
+    let prompt;
+    if (selection && question) {
+      prompt = `${context}\n\n---\nCourse material / question:\n"""\n${selection}\n"""\n\nFollow-up question from the student: ${question}`;
+    } else if (selection) {
+      prompt = `${context}\n\n---\nSelected text from the course:\n"""\n${selection}\n"""\n\nAnswer the question in the selected text.`;
+    } else {
+      prompt = `${context}\n\n---\nStudent question: ${question}`;
+    }
+
+    try {
+      const json = await callGemini(key, {
+        systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
+        contents: [{ role: 'user', parts: [{ text: prompt }] }],
+        generationConfig: { temperature: 0.2, maxOutputTokens: 900 }
+      });
+      if (token !== askToken) return; // a newer question replaced this one
+      $body.innerHTML = renderMarkdown(extractAnswer(json));
+      $send.disabled = false;
+    } catch (err) {
+      if (token !== askToken) return;
+      if (/API key/i.test(err.message) || /key is not valid|rejected/i.test(err.message)) {
+        askForKey();
+        $body.insertAdjacentHTML('afterbegin', `<span class="sa-err">${escapeHtml(err.message)}</span><br>`);
+        return;
+      }
+      setError(err.message);
+    }
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* selection trigger                                                   */
+  /* ------------------------------------------------------------------ */
+
+  let debounce = null;
+
+  function selectionInPanel(sel) {
+    return sel && panel.contains(sel.anchorNode);
+  }
+
+  function isEditable(node) {
+    const el = node && node.nodeType === 1 ? node : node && node.parentElement;
+    if (!el) return false;
+    return !!el.closest('input, textarea, [contenteditable="true"]');
+  }
+
+  function onSelectionSettled() {
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || selectionInPanel(sel)) return;
+    if (isEditable(sel.anchorNode)) return;
+    const text = sel.toString().trim();
+    if (text.length < MIN_CHARS) return;
+    currentSelection = text.length > MAX_CHARS ? text.slice(0, MAX_CHARS) : text;
+    try {
+      const range = sel.getRangeAt(0);
+      const rect = range.getBoundingClientRect();
+      if (rect.width || rect.height) lastRect = rect;
+    } catch (_) { /* no rect — keep panel where it is */ }
+    ask('').catch(() => {}); // ask() handles errors internally; guard anyway
+  }
+
+  document.addEventListener('mouseup', () => {
+    clearTimeout(debounce);
+    debounce = setTimeout(onSelectionSettled, ASK_DELAY_MS);
+  });
+  document.addEventListener('keyup', (e) => {
+    if (e.key === 'Shift' || e.key.startsWith('Arrow')) {
+      clearTimeout(debounce);
+      debounce = setTimeout(onSelectionSettled, ASK_DELAY_MS);
+    }
+  });
+
+  /* ------------------------------------------------------------------ */
+  /* menu                                                                */
+  /* ------------------------------------------------------------------ */
+
+  GM_registerMenuCommand('Set Gemini API key', () => {
+    openPanel();
+    askForKey();
+  });
+  GM_registerMenuCommand('Toggle assistant panel', togglePanel);
+
+  if (!getKey()) {
+    // first run: don't nag with the panel, just leave the menu available
+    $status.textContent = 'no api key';
+  }
+})();
