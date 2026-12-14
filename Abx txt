@@ -1,5 +1,5 @@
 // ==UserScript==
-// @name         Instant Claim + Result Capture (chat-rain-button)
+// @name         Instan
 // @namespace    local.claim.autoclicker
 // @version      1.5.0
 // @description  Clicks button.chat-rain-button instantly on hulusport.com and its embedded game frame; captures the name that replaces it.
